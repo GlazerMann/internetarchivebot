@@ -18,7 +18,7 @@ jobs:
       - uses: shivammathur/setup-php@v2
         with:
           # Matches config.platform.php in composer.json
-          php-version: '7.4'
+          php-version: '8.4'
           coverage: none
 
       - name: Check syntax of every PHP file
