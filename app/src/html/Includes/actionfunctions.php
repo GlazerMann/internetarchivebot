@@ -495,7 +495,7 @@ function toggleFPStatus() {
 					);
 					$bodyObject->assignAfterElement( "actionuser", $userObject->getUsername() );
 					$bodyObject->assignAfterElement( "htmlurl", HTMLLoader::escapeURLAttribute( $result['url'] ) );
-					$bodyObject->assignAfterElement( "url", $result['url'] );
+					$bodyObject->assignAfterElement( "url", HTMLLoader::escapeHTML( $result['url'] ) );
 					$bodyObject->finalize();
 					$subjectObject = new HTMLLoader( "{{{fpreportsubject}}}", $userObject2->getLanguage() );
 					$subjectObject->finalize();
@@ -506,7 +506,7 @@ function toggleFPStatus() {
 					);
 				}
 				$mainHTML->setMessageBox( "success", "{{{successheader}}}", "{{{fpdeclinesuccess}}}" );
-				$mainHTML->assignAfterElement( "url", $result['url'] );
+				$mainHTML->assignAfterElement( "url", HTMLLoader::escapeHTML( $result['url'] ) );
 
 				return true;
 			} else {
@@ -540,7 +540,7 @@ function toggleFPStatus() {
 					);
 					$bodyObject->assignAfterElement( "actionuser", $userObject->getUsername() );
 					$bodyObject->assignAfterElement( "htmlurl", HTMLLoader::escapeURLAttribute( $result['url'] ) );
-					$bodyObject->assignAfterElement( "url", $result['url'] );
+					$bodyObject->assignAfterElement( "url", HTMLLoader::escapeHTML( $result['url'] ) );
 					$bodyObject->finalize();
 					$subjectObject = new HTMLLoader( "{{{fpreportsubject}}}", $userObject2->getLanguage() );
 					$subjectObject->finalize();
@@ -551,7 +551,7 @@ function toggleFPStatus() {
 					);
 				}
 				$mainHTML->setMessageBox( "success", "{{{successheader}}}", "{{{fpopensuccess}}}" );
-				$mainHTML->assignAfterElement( "url", $result['url'] );
+				$mainHTML->assignAfterElement( "url", HTMLLoader::escapeHTML( $result['url'] ) );
 
 				return true;
 			} else {
@@ -573,7 +573,7 @@ function runCheckIfDead() {
 	if ( !validatePermission( "fpruncheckifdeadreview" ) ) return false;
 	if ( !validateChecksum() ) return false;
 	if ( !validateNotBlocked() ) return false;
-	$checkIfDead = new CheckIfDead();
+	$checkIfDead = new PublicCheckIfDead();
 	$sql =
 		"SELECT * FROM " . DB::quoteIdentifier( SECONDARYDB ) . ".externallinks_fpreports LEFT JOIN " . DB::quoteIdentifier( DB ) . ".externallinks_global ON " . DB::quoteIdentifier( SECONDARYDB ) . ".externallinks_fpreports.report_url_id=" . DB::quoteIdentifier( DB ) . ".externallinks_global.url_id LEFT JOIN " . DB::quoteIdentifier( SECONDARYDB ) . ".externallinks_user ON " . DB::quoteIdentifier( SECONDARYDB ) . ".externallinks_fpreports.report_user_id=" . DB::quoteIdentifier( SECONDARYDB ) . ".externallinks_user.user_link_id AND " . DB::quoteIdentifier( SECONDARYDB ) . ".externallinks_fpreports.wiki=" . DB::quoteIdentifier( SECONDARYDB ) . ".externallinks_user.wiki LEFT JOIN " . DB::quoteIdentifier( DB ) . ".externallinks_paywall on " . DB::quoteIdentifier( DB ) . ".externallinks_global.paywall_id=" . DB::quoteIdentifier( DB ) . ".externallinks_paywall.paywall_id WHERE `report_status` = '0';";
 	$res = $dbObject->queryDB( $sql );
@@ -996,7 +996,7 @@ function reportFalsePositive( &$jsonOut = false ) {
 				$alreadyReported[] = $result['url'];
 			}
 			$urls = array_diff( $urls, $alreadyReported, $notfound, $notDead );
-			$checkIfDead = new CheckIfDead();
+			$checkIfDead = new PublicCheckIfDead();
 			$results = $checkIfDead->areLinksDead( $urls );
 			$errors = $checkIfDead->getErrors();
 			$whitelisted = [];
@@ -1024,7 +1024,9 @@ function reportFalsePositive( &$jsonOut = false ) {
 			}
 
 			foreach ( $urls as $id => $url ) {
-				if ( $results[$url] !== true ) {
+				// Only a link that was seen working resets its domain.  One that could not be judged (null), for example because
+				// the site turns our checker away, goes to the reviewers like a dead one.
+				if ( ( $results[$url] ?? null ) === false ) {
 					$toReset[] = $url;
 				} else {
 					if ( !in_array( $url, $whitelisted ) ) $toReport[] = $url;
@@ -1064,7 +1066,7 @@ function reportFalsePositive( &$jsonOut = false ) {
 	}
 	foreach ( $toReport as $report ) {
 		if ( $dbObject->insertFPReport( WIKIPEDIA, $userObject->getUserLinkID(), $URLCache[$report]['url_id'],
-		                               CHECKIFDEADVERSION, $errors[$report]
+		                               CHECKIFDEADVERSION, $errors[$report] ?? "INCONCLUSIVE"
 		)
 		) {
 			$dbObject->insertLogEntry( "global", WIKIPEDIA, "fpreport", "report", $URLCache[$report]['url_id'],
@@ -2146,7 +2148,8 @@ function toggleRunPage() {
 }
 
 function analyzePage( &$jsonOut = false ) {
-	global $loadedArguments, $dbObject, $userObject, $mainHTML, $modifiedLinks, $runStats, $accessibleWikis, $locales, $checkIfDead;
+	global $loadedArguments, $dbObject, $userObject, $mainHTML, $modifiedLinks, $runStats, $accessibleWikis, $locales, $checkIfDead,
+	       $editCaptcha;
 
 	if ( $jsonOut !== false ) $jsonOut['result'] = "fail";
 	if ( !validateToken( $jsonOut ) ) return false;
@@ -2295,6 +2298,13 @@ function analyzePage( &$jsonOut = false ) {
 
 	$runstart = microtime( true );
 
+	// An answer to the CAPTCHA the wiki asked for on the last try goes with this run's edit.
+	if ( isset( $loadedArguments['captchaid'], $loadedArguments['captchaword'] ) &&
+	    API::isValidCaptchaID( $loadedArguments['captchaid'] ) && is_string( $loadedArguments['captchaword'] ) &&
+	    trim( $loadedArguments['captchaword'] ) !== '' ) {
+		API::$captchaAnswer = [ 'id' => $loadedArguments['captchaid'], 'word' => trim( $loadedArguments['captchaword'] ) ];
+	}
+
 	echo "<!--\n";
 
 	if ( !API::botLogon() ) {
@@ -2328,13 +2338,27 @@ function analyzePage( &$jsonOut = false ) {
 	$runStats = $parser->analyzePage( $modifiedLinks, true, $editError );
 	$commObject->closeResources();
 	$parser = $commObject = null;
+	// An answer that wasn't used, because no edit was made, isn't kept for later.
+	API::$captchaAnswer = null;
 
 	API::disableProfiling( $page['pageid'], $page['title'] );
 
 	if ( isset( $locales[$userObject->getLanguage()] ) ) setlocale( LC_ALL, $locales[$userObject->getLanguage()] );
 
 	if ( !empty( $editError ) ) {
-		if ( $jsonOut === false ) {
+		// If the wiki wants a CAPTCHA, pass it on, so the user can answer it and run the page again.
+		$captcha = API::getEditCaptchaChallenge();
+		if ( $captcha !== false && $jsonOut === false ) {
+			$editCaptcha = $captcha;
+			$mainHTML->setMessageBox( "warning", "{{{captcharequiredheader}}}", "{{{captcharequiredmessage}}}" );
+		} elseif ( $captcha !== false ) {
+			$jsonOut['result'] = "fail";
+			$jsonOut['analyzeerror'] = "captcha";
+			$jsonOut['captcha'] = $captcha;
+			$jsonOut['errormessage'] =
+				"The wiki wants a CAPTCHA answered before it accepts this edit.  Send the same request again with " .
+				"captchaid and captchaword.";
+		} elseif ( $jsonOut === false ) {
 			$mainHTML->setMessageBox( "danger", "{{{analysepageerrorheader}}}",
 			                          str_replace( 'href="/', 'href="' . str_replace( 'w/api.php', '', API ),
 			                                       API::wikitextToHTML( $editError )
@@ -2903,7 +2927,8 @@ function changeConfiguration() {
 			'no_talk_tags'              => 'string', 'paywall_tags' => 'string', 'deadlink_tags' => 'string',
 			'inlang_tags'               => 'string',
 			'verify_dead'               => 'bool', 'archive_alive' => 'bool', 'convert_archives' => 'bool',
-			'convert_archives_encoding' => 'bool', 'convert_to_cites' => 'bool', 'mladdarchivetalkonly' => 'string',
+			'convert_archives_encoding' => 'bool', 'leave_archive_urls' => 'bool', 'convert_to_cites' => 'bool',
+			'mladdarchivetalkonly'      => 'string',
 			'mltaggedtalkonly'          => 'string', 'mltagremovedtalkonly' => 'string', 'mladdarchive' => 'string',
 			'mlmodifyarchive'           => 'string', 'mlfix' => 'string', 'mltagged' => 'string',
 			'mltagremoved'              => 'string', 'mldefault' => 'string', 'plerror' => 'string',
@@ -2987,6 +3012,10 @@ function changeConfiguration() {
 
 							return false;
 						}
+						break;
+					case "leave_archive_urls":
+						// This setting came later, so a form or API client that doesn't send it means "no".
+						if ( !isset( $loadedArguments[$key] ) ) $loadedArguments[$key] = 0;
 						break;
 					case "rate_limit":
 						$loadedArguments[$key] = 0;
@@ -3093,6 +3122,12 @@ function submitBotJob( &$jsonOut = false ) {
 			$page = ucfirst( trim( str_replace( '_', ' ', $page ) ) );
 			if ( $page !== '' ) $pages[$page] = $page;
 		}
+		$submitLimit = 500;
+		if ( $userObject->validatePermission( "botsubmitlimitnolimit" ) ) $submitLimit = PHP_INT_MAX;
+		elseif ( $userObject->validatePermission( "botsubmitlimit50000" ) ) $submitLimit = 50000;
+		elseif ( $userObject->validatePermission( "botsubmitlimit5000" ) ) $submitLimit = 5000;
+		// Category lookups stop once past the limit, since the job would be rejected anyway.
+		$categoryLimit = $submitLimit === PHP_INT_MAX ? false : $submitLimit;
 		$expandedPages = [];
 		$categoryNamespace = null;
 		foreach ( $pages as $page ) {
@@ -3105,7 +3140,7 @@ function submitBotJob( &$jsonOut = false ) {
 					$isCategory = $categoryNamespace !== false && strcasecmp( $namespace, $categoryNamespace ) === 0;
 				}
 				if ( $isCategory ) {
-					$catPages = API::getArticlesFromCategory( [ $page ] );
+					$catPages = API::getArticlesFromCategory( [ $page ], [], false, $categoryLimit );
 					if ( $catPages === false ) {
 						if ( $jsonOut === false ) $mainHTML->setMessageBox( "danger", "{{{apierror}}}", "{{{botjobcategoryloadfailed}}}" );
 						else {
@@ -3119,6 +3154,8 @@ function submitBotJob( &$jsonOut = false ) {
 						$title = ucfirst( trim( str_replace( '_', ' ', $catPage['title'] ) ) );
 						if ( $title !== '' ) $expandedPages[$title] = $title;
 					}
+					// Already over the limit; the check below rejects the job.
+					if ( count( $expandedPages ) > $submitLimit ) break;
 					continue;
 				}
 			}
@@ -3134,10 +3171,6 @@ function submitBotJob( &$jsonOut = false ) {
 			return false;
 		}
 
-		$submitLimit = 500;
-		if ( $userObject->validatePermission( "botsubmitlimitnolimit" ) ) $submitLimit = PHP_INT_MAX;
-		elseif ( $userObject->validatePermission( "botsubmitlimit50000" ) ) $submitLimit = 50000;
-		elseif ( $userObject->validatePermission( "botsubmitlimit5000" ) ) $submitLimit = 5000;
 		if ( count( $pages ) > $submitLimit ) {
 			$requiredPermission = $submitLimit == 50000 ? "botsubmitlimitnolimit" :
 				( $submitLimit == 5000 ? "botsubmitlimit50000" : "botsubmitlimit5000" );

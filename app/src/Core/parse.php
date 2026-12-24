@@ -38,7 +38,26 @@
 
 use Wikimedia\DeadlinkChecker\CheckIfDead;
 
+/**
+ * Thrown when parsing a page's links takes longer than Parser::PARSE_TIME_LIMIT
+ */
+class ParseTimeLimitException extends Exception {
+}
+
 class Parser {
+
+	/**
+	 * Longest time, in seconds, that parsing one page's links may take
+	 */
+	private const PARSE_TIME_LIMIT = 60;
+
+	/**
+	 * When the current page parse must stop, as a microtime( true ) value.  False when no parse is running.
+	 *
+	 * @var float|false
+	 * @access protected
+	 */
+	protected $parseDeadline = false;
 
 	/**
 	 * The API class
@@ -126,7 +145,7 @@ class Parser {
 	 */
 	public function __construct( API $commObject ) {
 		$this->commObject = $commObject;
-		$this->deadCheck = new CheckIfDead( 20, 60, CIDUSERAGENT, true, true );
+		$this->deadCheck = new PublicCheckIfDead( 20, 60, CIDUSERAGENT, true, true );
 		$tmp = GENERATORCLASS;
 		$this->generator = new $tmp( $commObject );
 		CiteMap::loadGenerator( $this->generator );
@@ -355,23 +374,20 @@ class Parser {
 					) {
 						// Populate URLs that need we need to retrieve an archive for
 						if ( $i == 1 && $this->commObject->config['tag_only'] == 0 ) {
-							if ( $reference === false ) {
-								$toFetch[$tid] = [
-									$link['url'], ( $this->commObject->config['archive_by_accessdate'] == 1 ?
-										( $link['access_time'] != "x" ? $link['access_time'] : null ) : null )
-								];
-							} else {
-								$toFetch["$tid:$id"] = [
+							// A source that already has a working snapshot of its own URL keeps it, even when only its
+							// formatting needs fixing.  It isn't looked up again, so a different snapshot can't replace it.
+							if ( !$this->hasUsableArchive( $link ) ) {
+								$toFetch[$reference === false ? $tid : "$tid:$id"] = [
 									$link['url'], ( $this->commObject->config['archive_by_accessdate'] == 1 ?
 										( $link['access_time'] != "x" ? $link['access_time'] : null ) : null )
 								];
 							}
 						} elseif ( $i == 2 ) {
-							// Do actual work
+							// Do actual work.  Sources that weren't looked up fall back to the archive they already have.
 							$temp = false;
 							if ( $this->commObject->config['tag_only'] == 0 &&
-							    ( ( ( ( $reference === false && ( $temp = $fetchResponse[$tid] ) !== false ) ||
-							          ( $reference === true && ( $temp = $fetchResponse["$tid:$id"] ) !== false ) ) &&
+							    ( ( ( ( $reference === false && ( $temp = $fetchResponse[$tid] ?? false ) !== false ) ||
+							          ( $reference === true && ( $temp = $fetchResponse["$tid:$id"] ?? false ) !== false ) ) &&
 							        !is_null( $temp ) ) || ( $temp === false && !empty( $link['archive_url'] ) &&
 							                                 API::isArchive( $link['archive_url'], $temp
 							                                 ) &&
@@ -492,7 +508,7 @@ class Parser {
 						if ( $links[$tid]['link_type'] == "reference" ) {
 							$makeModification = true;
 							foreach ( $links[$tid]['reference'] as $id => $link ) {
-								if ( !is_numeric( $id ) ) continue;
+								if ( !is_numeric( $id ) || !isset( $link['newdata'] ) ) continue;
 								if ( $this->isLikelyFalsePositive( "$tid:$id", $link, $modifyLink ) ) {
 									if ( $reverter !== false ) {
 										$toCheck["$tid:$id"] = $link['url'];
@@ -500,20 +516,14 @@ class Parser {
 									}
 								}
 								$makeModification = $modifyLink && $makeModification;
-								if ( $modifyLink === false ) {
-									switch ( $modifiedLinks["$tid:$id"]['type'] ) {
-										case "fix":
-										case "modifyarchive":
-										case "tagremoved":
-										case "addarchive":
-											$rescued--;
-											break;
-										case "tagged":
-											$tagged--;
-											$notrescued--;
-											break;
-									}
-									unset( $modifiedLinks["$tid:$id"] );
+							}
+							if ( !$makeModification ) {
+								// The replacement covers the whole reference. Discard all proposed edits.
+								unset( $links[$tid]['newstring'] );
+								foreach ( $links[$tid]['reference'] as $id => $link ) {
+									if ( !is_numeric( $id ) || !isset( $link['newdata'] ) ) continue;
+									$this->discardProposedEdit( "$tid:$id", $link, $modifiedLinks, $linkStats,
+									                            $rescued, $tagged, $notrescued );
 								}
 							}
 							if ( $makeModification === true ) {
@@ -527,7 +537,7 @@ class Parser {
 							                                  $makeModification
 							) ) {
 								if ( $reverter !== false ) {
-									$toCheck[$tid] = $link['url'];
+									$toCheck[$tid] = $links[$tid][$links[$tid]['link_type']]['url'];
 									$toCheckMeta[$tid] = $userData;
 								}
 							} elseif ( $makeModification === true ) {
@@ -538,19 +548,8 @@ class Parser {
 							}
 
 							if ( $makeModification === false ) {
-								switch ( $modifiedLinks["$tid:0"]['type'] ) {
-									case "fix":
-									case "modifyarchive":
-									case "tagremoved":
-									case "addarchive":
-										$rescued--;
-										break;
-									case "tagged":
-										$tagged--;
-										$notrescued--;
-										break;
-								}
-								unset( $modifiedLinks["$tid:0"] );
+								$this->discardProposedEdit( "$tid:0", $links[$tid][$links[$tid]['link_type']],
+								                            $modifiedLinks, $linkStats, $rescued, $tagged, $notrescued );
 							}
 						}
 					} else {
@@ -636,7 +635,9 @@ class Parser {
 			$toWhitelist = [];
 			$toReport = [];
 			foreach ( $toCheck as $id => $url ) {
-				if ( $results[$url] !== true ) {
+				// Only a link that was seen working resets its domain.  One that could not be judged (null), for example because
+				// the site turns our checker away, goes to the reviewers like a dead one.
+				if ( ( $results[$url] ?? null ) === false ) {
 					$toReset[] = $url;
 				} else {
 					if ( !in_array( $url, $whitelisted ) ) {
@@ -648,7 +649,7 @@ class Parser {
 				$tid = array_search( $report, $toCheck );
 				if ( $this->dbObject->insertFPReport( WIKIPEDIA, $toCheckMeta[$tid]['user_link_id'],
 				                                     $this->commObject->db->dbValues[$tid]['url_id'],
-				                                     CHECKIFDEADVERSION, $errors[$report]
+				                                     CHECKIFDEADVERSION, $errors[$report] ?? "INCONCLUSIVE"
 				) ) {
 					$this->dbObject->insertLogEntry( "global", WIKIPEDIA, "fpreport", "report",
 					                                 $this->commObject->db->dbValues[$tid]['url_id'], $report,
@@ -1288,12 +1289,53 @@ class Parser {
 	 * @param bool $webRequest Return false is analysis exceeds 300 parsed elements
 	 *
 	 * @access    public
-	 * @return array All parsed links
+	 * @return array|false All parsed links.  False if the page can't be parsed, or parsing takes longer than
+	 *     PARSE_TIME_LIMIT seconds.
 	 * @license   https://www.gnu.org/licenses/agpl-3.0.txt
 	 * @copyright Copyright (c) 2015-2026, Maximilian Doerr, Internet Archive
 	 * @author    Maximilian Doerr (Cyberpower678)
 	 */
 	public function parseLinks( $referenceOnly = false, $text = false, $webRequest = false ) {
+		// Nested parses of reference and template contents share the outermost call's deadline.
+		if ( $this->parseDeadline !== false ) return $this->parseLinksWithinDeadline( $referenceOnly, $text, $webRequest );
+
+		$this->parseDeadline = microtime( true ) + self::PARSE_TIME_LIMIT;
+		try {
+			return $this->parseLinksWithinDeadline( $referenceOnly, $text, $webRequest );
+		} catch ( ParseTimeLimitException $e ) {
+			echo "ERROR: PARSE TIME LIMIT EXCEEDED\n";
+
+			return false;
+		} finally {
+			$this->parseDeadline = false;
+		}
+	}
+
+	/**
+	 * Throw if the current page parse has run past its deadline
+	 *
+	 * @access    protected
+	 * @return void
+	 * @throws ParseTimeLimitException
+	 */
+	protected function checkParseDeadline() {
+		if ( $this->parseDeadline !== false && microtime( true ) > $this->parseDeadline ) {
+			throw new ParseTimeLimitException( "Parsing took longer than " . self::PARSE_TIME_LIMIT . " seconds" );
+		}
+	}
+
+	/**
+	 * Does the work of parseLinks().  Throws ParseTimeLimitException once the page's parse deadline has passed.
+	 *
+	 * @param bool $referenceOnly
+	 * @param string $text Page text to analyze
+	 * @param bool $webRequest Return false is analysis exceeds 300 parsed elements
+	 *
+	 * @access    protected
+	 * @return array|false All parsed links
+	 * @throws ParseTimeLimitException
+	 */
+	protected function parseLinksWithinDeadline( $referenceOnly = false, $text = false, $webRequest = false ) {
 		$returnArray = [];
 		$namedReferences = [];
 
@@ -1340,6 +1382,7 @@ class Parser {
 			unset( $start, $startOffset, $end );
 			$subArray = [];
 
+			$this->checkParseDeadline();
 			if ( IAVERBOSE ) {
 				echo "Processing offset $pos\n";
 			}
@@ -2110,6 +2153,7 @@ class Parser {
 	                                     $toUpdate = false, $skipAhead = []
 	) {
 		$bracketOffsets = [];
+		$pageLength = strlen( $pageText );
 
 		$nestingExcluded = [ '[[', '[' ];
 
@@ -2128,8 +2172,6 @@ class Parser {
 					if ( $pos <= $skipStart || $pos <= $skipEnd ) break;
 				}
 			} else $skipStart = $skipEnd = false;
-			unset( $tOffset, $tOffset2, $conflictingBracket, $lastEnd );
-			$tOffset = $pos;
 			$conflict = [];
 			$skipString = "";
 			foreach ( $conflictingBrackets as $bracketItemSub ) {
@@ -2139,13 +2181,12 @@ class Parser {
 					$conflict[1] = $bracketItemSub;
 				}
 			}
-			do {
-				if ( isset( $tOffset ) && isset( $tOffset2 ) ) {
-					unset( $inside[$tOffset], $inside[$tOffset2] );
-					$tOffset = $tOffset2 + 1;
-
-				}
+			$searchStart = $pos;
+			while ( $searchStart <= $pageLength ) {
+				$tOffset = $searchStart;
+				unset( $tOffset2, $conflictingBracket );
 				do {
+					$this->checkParseDeadline();
 					$reset = false;
 					if ( isset( $conflictingBracket ) ) {
 						if ( $conflictingBracket[0] == $bracketItem[0] ) {
@@ -2161,7 +2202,9 @@ class Parser {
 						unset( $conflictingBracket );
 					}
 
+					if ( $tOffset > $pageLength ) break 2;
 					$tOffset = strpos( $pageText, $bracketItem[0], $tOffset );
+					if ( $tOffset === false ) break 2;
 					$skipString = "";
 
 					while ( $skipEnd !== false && $tOffset >= $skipEnd ) {
@@ -2185,10 +2228,12 @@ class Parser {
 					$moveStart = false;
 					if ( $tOffset !== false ) {
 						do {
+							// Unbalanced brackets make this loop rescan the rest of the page, so it's quadratic.
+							$this->checkParseDeadline();
 							$reset = false;
 							$skipString = "";
 							if ( !isset( $tOffset2 ) ) {
-								$lastEnd = $tOffset2 = strpos( $pageText, $bracketItem[1], $tOffset );
+								$tOffset2 = strpos( $pageText, $bracketItem[1], $tOffset );
 							} else {
 								if ( !$moveStart ) {
 									try {
@@ -2199,10 +2244,9 @@ class Parser {
 										$tOffset2 = false;
 									}
 								}
-								if ( !isset( $lastEnd ) ) $lastEnd = $tOffset2;
 								if ( $tOffset2 === false ) {
 									$moveStart = true;
-								} else $lastEnd = $tOffset2;
+								}
 								if ( $moveStart ) {
 									$tOffset =
 										strpos( $pageText, $bracketItem[0], $tOffset + strlen( $bracketItem[0] ) );
@@ -2282,7 +2326,8 @@ class Parser {
 						} while ( $reset || $nestedOpened != $nestedClosed );
 					}
 
-					if ( $tOffset !== false && $tOffset2 !== false && !empty( $conflict ) ) {
+					if ( $tOffset === false ) break 2;
+					if ( $tOffset2 !== false && !empty( $conflict ) ) {
 						if ( $bracketItem[0] == $conflict[0][0] &&
 						    substr( $pageText, $tOffset, strlen( $conflict[0][1] ) ) == $conflict[0][1] ) {
 							$conflictingBracket = $conflict[0];
@@ -2292,21 +2337,26 @@ class Parser {
 							$conflictingBracket = $conflict[1];
 							continue;
 						} else unset( $conflictingBracket );
-					} elseif ( $tOffset && $tOffset2 === false ) {
+					} elseif ( $tOffset2 === false ) {
 						$tOffset += strlen( $bracketItem[0] );
 						$reset = true;
 					}
 
 				} while ( $reset || isset( $conflictingBracket ) );
 
-				if ( $tOffset !== false && $tOffset2 !== false ) {
+				if ( $tOffset === false || $tOffset2 === false ) break;
+				$candidate = $inside;
+				$candidate[$tOffset] = $bracketItem[0];
+				$candidate[$tOffset2] = $bracketItem[1];
+				if ( $this->parseValidateOffsets( $candidate, $brackets, $exclude ) ) {
 					$bracketOffsets[$bracketItem[0]] = $tOffset;
 					$bracketOffsets[$bracketItem[1]] = $tOffset2;
-					$inside[$tOffset] = $bracketItem[0];
-					$inside[$tOffset2] = $bracketItem[1];
+					$inside = $candidate;
+					break;
 				}
-
-			} while ( !$this->parseValidateOffsets( $inside, $brackets, $exclude ) );
+				// Keep the prior offsets intact and try the next candidate.
+				$searchStart = max( $searchStart, $tOffset2 ) + 1;
+			}
 		}
 
 		return $bracketOffsets;
@@ -2614,6 +2664,12 @@ class Parser {
 			if ( isset( $match[1] ) ) {
 				$returnArray['fragment'] = $match[1];
 			} else $returnArray['fragment'] = null;
+			// When an archive is used as the URL, its fragment is only left in the URL as written.
+			if ( $returnArray['is_archive'] === true && empty( $returnArray['fragment'] ) &&
+			    !empty( $returnArray['original_url'] ) ) {
+				$parts = $this->deadCheck->parseURL( $returnArray['original_url'] );
+				if ( !empty( $parts['fragment'] ) ) $returnArray['fragment'] = $parts['fragment'];
+			}
 			if ( isset( $returnArray['archive_url'] ) ) {
 				$parts = $this->deadCheck->parseURL( $returnArray['archive_url'] );
 				if ( isset( $parts['fragment'] ) ) {
@@ -3017,6 +3073,8 @@ class Parser {
 										$returnArray['original_url'] = $returnArray['url'] = $match[1];
 									} else $returnArray['original_url'] = $returnArray['url'] = $value;
 									if ( API::isArchive( $returnArray['url'], $returnArray ) ) {
+										// Some wikis' citation templates handle an archive in the URL parameter themselves, so leave the citation as it is.
+										if ( !empty( $this->commObject->config['leave_archive_urls'] ) ) return true;
 										$returnArray['archive_type'] = "invalid";
 										$returnArray['has_archive'] = true;
 										$returnArray['is_archive'] = true;
@@ -3900,6 +3958,73 @@ class Parser {
 	}
 
 	/**
+	 * Seconds of request time one host may use for dead-link checks on a single page
+	 */
+	private const HOST_CHECK_TIME_BUDGET = 120;
+
+	/**
+	 * Check links for being dead without letting one slow host hold up the page
+	 *
+	 * Links on the same host are checked one at a time, so a host that stalls every request would otherwise cost a
+	 * full timeout per link.  The links are checked in rounds of at most one link per host.  Once a host has used up
+	 * HOST_CHECK_TIME_BUDGET seconds of request time, its remaining links are left for a later run.  Each host's most
+	 * overdue links go first, so all of them get checked over time.
+	 *
+	 * @param array $toCheck URLs to check, keyed by link ID.  Links that weren't checked are removed.
+	 *
+	 * @access    protected
+	 * @return array [ results, errors, request details ], each keyed by URL like CheckIfDead's own getters
+	 */
+	protected function checkLinksWithinHostBudget( array &$toCheck ) {
+		$queues = [];
+		foreach ( $toCheck as $tid => $url ) {
+			$parts = $this->deadCheck->parseURL( $url );
+			$host = ( $parts === false || empty( $parts['host'] ) ) ? '' : strtolower( $parts['host'] );
+			$queues[$host][$tid] = (int)( $this->commObject->db->dbValues[$tid]['last_deadCheck'] ?? 0 );
+		}
+		foreach ( $queues as $host => $queue ) {
+			asort( $queues[$host] );
+		}
+
+		$results = $errors = $details = $hostTime = $checked = [];
+		$round = 0;
+		while ( true ) {
+			$batch = $batchHosts = [];
+			foreach ( $queues as $host => $queue ) {
+				if ( empty( $queue ) || ( $hostTime[$host] ?? 0 ) >= self::HOST_CHECK_TIME_BUDGET ) continue;
+				$tid = array_key_first( $queue );
+				unset( $queues[$host][$tid] );
+				$batch[$tid] = $toCheck[$tid];
+				$batchHosts[$tid] = $host;
+			}
+			if ( empty( $batch ) ) break;
+			if ( $round++ > 0 ) $this->pauseBetweenCheckRounds();
+
+			foreach ( $this->deadCheck->areLinksDead( $batch ) as $url => $result ) $results[$url] = $result;
+			foreach ( $this->deadCheck->getErrors() as $url => $error ) $errors[$url] = $error;
+			foreach ( $this->deadCheck->getRequestDetails() as $url => $detail ) $details[$url] = $detail;
+			foreach ( $batch as $tid => $url ) {
+				$checked[$tid] = true;
+				$hostTime[$batchHosts[$tid]] =
+					( $hostTime[$batchHosts[$tid]] ?? 0 ) + (float)( $details[$url]['total_time'] ?? 0 );
+			}
+		}
+		$toCheck = array_intersect_key( $toCheck, $checked );
+
+		return [ $results, $errors, $details ];
+	}
+
+	/**
+	 * Wait between rounds of dead-link checks, the same pause CheckIfDead takes between its own batches
+	 *
+	 * @access    protected
+	 * @return void
+	 */
+	protected function pauseBetweenCheckRounds() {
+		sleep( 1 );
+	}
+
+	/**
 	 * Update the link details array with values stored in the DB, and vice versa
 	 * Updates the dead status of the given link
 	 *
@@ -3926,19 +4051,7 @@ class Parser {
 				$toCheck[$tid] = $link['url'];
 			}
 		}
-		$results = $this->deadCheck->areLinksDead( $toCheck );
-		$errors = $this->deadCheck->getErrors();
-		$details = $this->deadCheck->getRequestDetails();
-		// $snapshots  = $this->deadCheck->getRequestSnapshots();
-		// A rate-limited request (HTTP 429) says nothing about whether the page exists.  Count it as inconclusive, so the
-		// stored state stays as it is and the link gets checked again next time.
-		foreach ( $toCheck as $url ) {
-			if ( isset( $results[$url] ) && $results[$url] === true &&
-			    ( ( isset( $details[$url]['http_code'] ) && $details[$url]['http_code'] == 429 ) ||
-			      ( isset( $errors[$url] ) && $errors[$url] == "RESPONSE CODE: 429" ) ) ) {
-				$results[$url] = null;
-			}
-		}
+		[ $results, $errors, $details ] = $this->checkLinksWithinHostBudget( $toCheck );
 		$externalIP = file_get_contents( "http://ipecho.net/plain" );
 		$hostName = gethostname();
 
@@ -4134,6 +4247,30 @@ class Parser {
 	}
 
 	/**
+	 * Whether a link already has a working snapshot of its own URL.  Such a link keeps its snapshot instead of
+	 * getting a different one from an archive lookup.
+	 *
+	 * @param array $link Link being analyzed
+	 *
+	 * @access    protected
+	 * @return bool
+	 * @license   https://www.gnu.org/licenses/agpl-3.0.txt
+	 * @copyright Copyright (c) 2015-2026, Maximilian Doerr, Internet Archive
+	 * @author    Maximilian Doerr (Cyberpower678)
+	 */
+	protected function hasUsableArchive( $link ) {
+		if ( isset( $link['invalid_archive'] ) || isset( $link['archive_mismatch'] ) ) return false;
+		if ( empty( $link['archive_url'] ) || $link['archive_url'] == "x" ) return false;
+		$archive = [];
+		if ( !API::isArchive( $link['archive_url'], $archive ) || isset( $archive['invalid_archive'] ) ||
+		    empty( $archive['url'] ) ) return false;
+
+		// The snapshot has to be of the link's own URL.  http and https count as the same.
+		return preg_replace( '/^https?:\/\//i', '', $archive['url'] ) ===
+		       preg_replace( '/^https?:\/\//i', '', $link['url'] );
+	}
+
+	/**
 	 * Rescue a link
 	 *
 	 * @param array $link Link being analyzed
@@ -4225,7 +4362,9 @@ class Parser {
 				}
 
 				if ( !isset( $link['template_url'] ) ) {
-					$link['newdata']['link_template']['parameters'][$map['params'][$paramIndex]] = $link['url'];
+					// The stored URL has no fragment, so put the one from the citation back.
+					$link['newdata']['link_template']['parameters'][$map['params'][$paramIndex]] =
+						$link['url'] . ( !empty( $link['fragment'] ) ? "#" . $link['fragment'] : "" );
 				} else {
 					$link['newdata']['link_template']['parameters'][$map['params'][$paramIndex]] =
 						$link['template_url'];
@@ -4410,30 +4549,9 @@ class Parser {
 					if ( !is_numeric( $tid ) ) continue;
 					if ( !isset( $link['newdata'] ) ) continue;
 
-					$breakout = false;
-					foreach ( $lastRevLinks as $revLink ) {
-						if ( !is_array( $revLink ) ) continue;
-						if ( $revLink['link_type'] == "reference" ) {
-							foreach ( $revLink['reference'] as $ttid => $oldLink ) {
-								if ( !is_numeric( $ttid ) ) continue;
-								if ( isset( $oldLink['ignore'] ) ) continue;
+					$oldLink = API::findRevisionLink( $lastRevLinks, $link['url'] );
 
-								if ( $oldLink['url'] == $link['url'] ) {
-									$breakout = true;
-									break;
-								}
-							}
-						} else {
-							if ( isset( $revLink[$revLink['link_type']]['ignore'] ) ) continue;
-							if ( $revLink[$revLink['link_type']]['url'] == $link['url'] ) {
-								$oldLink = $revLink[$revLink['link_type']];
-								break;
-							}
-						}
-						if ( $breakout === true ) break;
-					}
-
-					if ( isset( $oldLink ) && is_array( $oldLink ) ) {
+					if ( is_array( $oldLink ) ) {
 						if ( API::isReverted( $oldLink, $link ) ) {
 							return $revisionID;
 						} else continue;
@@ -4442,28 +4560,7 @@ class Parser {
 			} else {
 				$link = $newlink[$newlink['link_type']];
 
-				$breakout = false;
-				foreach ( $lastRevLinks as $revLink ) {
-					if ( !is_array( $revLink ) ) continue;
-					if ( $revLink['link_type'] == "reference" ) {
-						foreach ( $revLink['reference'] as $ttid => $oldLink ) {
-							if ( !is_numeric( $ttid ) ) continue;
-							if ( isset( $oldLink['ignore'] ) ) continue;
-
-							if ( $oldLink['url'] == $link['url'] ) {
-								$breakout = true;
-								break;
-							}
-						}
-					} else {
-						if ( isset( $revLink[$revLink['link_type']]['ignore'] ) ) continue;
-						if ( $revLink[$revLink['link_type']]['url'] == $link['url'] ) {
-							$oldLink = $revLink[$revLink['link_type']];
-							break;
-						}
-					}
-					if ( $breakout === true ) break;
-				}
+				$oldLink = API::findRevisionLink( $lastRevLinks, $link['url'] );
 
 				if ( is_array( $oldLink ) ) {
 					if ( API::isReverted( $oldLink, $link ) ) {
@@ -4490,7 +4587,8 @@ class Parser {
 	 * @license   https://www.gnu.org/licenses/agpl-3.0.txt
 	 */
 	public function isLikelyFalsePositive( $id, $link, &$makeModification = true ) {
-		if ( is_null( $makeModification ) ) $makeModification = true;
+		// This output belongs to the current link, even when the caller reuses the variable.
+		$makeModification = true;
 		if ( $this->commObject->db->dbValues[$id]['live_state'] == 0 &&
 		    $this->commObject->db->dbValues[$id]['paywall_status'] != 2
 		) {
@@ -4527,6 +4625,28 @@ class Parser {
 		}
 
 		return false;
+	}
+
+	/** Remove a discarded page edit from the proposed changes and statistics. */
+	protected function discardProposedEdit( $key, $link, &$modifiedLinks, &$linkStats,
+	                                         &$rescued, &$tagged, &$notrescued ) {
+		if ( !isset( $modifiedLinks[$key] ) ) return;
+		switch ( $modifiedLinks[$key]['type'] ) {
+			case "fix":
+			case "modifyarchive":
+			case "tagremoved":
+			case "addarchive":
+				$rescued--;
+				$linkStats['rescued']--;
+				break;
+			case "tagged":
+				$tagged--;
+				$linkStats['tagged']--;
+				// An existing archive can trigger a status-only edit without increasing notrescued.
+				if ( empty( $link['has_archive'] ) ) $notrescued--;
+				break;
+		}
+		unset( $modifiedLinks[$key] );
 	}
 
 	/**

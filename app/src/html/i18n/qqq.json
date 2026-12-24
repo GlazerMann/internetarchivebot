@@ -407,6 +407,8 @@
 	"domaininterfaceinstructions1c": "Instructions",
 	"domaininterfaceinstructions1d": "Instructions",
 	"domaininterfaceinstructions1e": "Instructions",
+	"domaininterfaceinstructions1f": "Instructions for the domain search patterns. Keep ^, $, *, and the example domains as they are.",
+	"domainsearchpatterninvalid": "An error message in a red alert box, shown when a domain search pattern is malformed. Keep ^, $, * and the example domain as they are.",
 	"domaininterfaceinstructions2": "Instructions. Submit is {{msg-wm|Iabot-submit}}.",
 	"domaininterfaceinstructions3": "Instructions",
 	"domaininterfaceinstructions3a": "Instructions",
@@ -544,6 +546,7 @@
 	"viewbotqueue": "Permission description",
 	"viewfpreviewpage": "Permission description",
 	"viewmetricspage": "Permission description allowing access to the bot's performance-measurement page.",
+	"viewwikiconfig": "Permission description",
 	"whitelistdomains": "Permission description. \"Permalive\" must be consistent with {{msg-wm|Iabot-whitelisted}}.",
 	"whitelisturls": "Permission description",
 	"selectall": "Option to select all checkboxes",
@@ -731,6 +734,7 @@
 	"archivealivelocked": "Shown under the archive_alive setting on a wiki's configuration page when the wiki's farm is listed in the autoArchivedFarms system setting. The setting is then locked to \"No\".",
 	"convert_archives": "Setting label enabling conversion of supported archive shorthand/template forms to the configured long-form archive representation. Does not mean converting the original source's content to a different file format.",
 	"convert_archives_encoding": "Setting label for standardizing the percent-encoding of characters within archive URLs. This is URL encoding, not the language or character encoding of the page's prose.",
+	"leave_archive_urls": "Setting label. When enabled, the bot does not change a citation template whose URL parameter already holds an archive snapshot (for example a Wayback Machine link), because the wiki's citation templates handle that themselves. When disabled, the bot moves such archives into the archive parameter and restores the original URL.",
 	"convert_to_cites": "Setting label enabling conversion of plain external links into citation templates where the bot can do so. A cite template is a wiki citation template, not an HTML element.",
 	"tmladdarchivetalkonly": "Title for {{msg-wm|Iabot-tmladdarchivetalkonlyplaceholder}}",
 	"tmladdarchivetalkonlyplaceholder": "Hint describing a configurable item in a talk-only message that suggests adding an archive URL; translate as a proposed action rather than one already completed.",
@@ -855,5 +859,9 @@
 	"archivecopy": "Used as default link text for links to archived copies of web pages",
 	"pipelinelagwarning": "Warning message",
 	"pipelinelagwarningheader": "Warning header",
-	"timeoutnotice": "Information message regarding possible timeouts"
+	"timeoutnotice": "Information message regarding possible timeouts",
+	"captcharequiredheader": "Heading shown when the wiki asks for a CAPTCHA before it accepts the edit the bot generated for the analyzed page.",
+	"captcharequiredmessage": "Shown under the heading \"CAPTCHA needed\" when the wiki asks for a CAPTCHA. The CAPTCHA and an answer box appear in the analysis form, and the user submits the form again.",
+	"captchaprompt": "Label for the text box where the user types the answer to the CAPTCHA the wiki asked for.",
+	"captchaimagealt": "Alternative text for the CAPTCHA image, which is loaded from the wiki."
 }

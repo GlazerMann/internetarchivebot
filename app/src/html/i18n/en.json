@@ -386,6 +386,8 @@
   "domaininterfaceinstructions1c": "To prevent excessive search results or server crash, you must use at least 5 characters in your search term.",
   "domaininterfaceinstructions1d": "Alternatively, you can enable exact match searching. This removes the limit, but only returns a result if it is an exact match to the input.",
   "domaininterfaceinstructions1e": "Changing data with this tool has a wide impact on the affected URLs. Please be conscious of your actions. All actions are logged.",
+  "domaininterfaceinstructions1f": "You can narrow the search with ^ for the start of the domain, $ for its end, and * for whole parts of the domain. For example, *.example.com$ finds example.com and all its subdomains, such as www.example.com, but not myexample.com or example.com.au. A * can only stand for whole parts, so ex*ample doesn't work.",
+  "domainsearchpatterninvalid": "The search pattern can't be used. Put ^ only at the start and $ only at the end, and use * only for whole parts of the domain, such as *.example.com.",
   "domaininterfaceinstructions2": "Once the search results load, which can take time, select the domains it found from the list that you want to modify and push \"Submit\" at the bottom of the page.",
   "domaininterfaceinstructions3": "The tool will populate a list of affected pages and URLs, as well as the selected domains on the right, or bottom half, side of the page. On the left side, or top half, you can set a global domain state or change the state of existing URLs. Please bear the following in mind when making alterations:",
   "domaininterfaceinstructions3a": "Choosing alive or dead changes existing URLs only. Those URLs can still be modified individually. Choosing either option when a global domain state is in effect will remove that global state.",
@@ -524,6 +526,7 @@
   "viewbotqueue": "This permission grants users the ability to view the bot queue of all bot jobs.",
   "viewfpreviewpage": "This permission grants users the ability to access all the reported false positives.",
   "viewmetricspage": "This permission grants users the ability to access the bot's performance metrics.",
+  "viewwikiconfig": "This permission grants users the ability to read a wiki's bot configuration and citation rules through the API.",
   "whitelistdomains": "This permission grants users the ability to permalive entire domains encountered by the bot.",
   "whitelisturls": "This permission grants users the ability to permalive a URL encountered by the bot.",
   "selectall": "Select All",
@@ -711,6 +714,7 @@
   "archivealivelocked": "Locked off: this wiki's new links are already saved to the Wayback Machine when they're added.",
   "convert_archives": "Convert archives to long-form format",
   "convert_archives_encoding": "Normalize archive URL encoding",
+  "leave_archive_urls": "Leave citations alone when their URL is already an archive",
   "convert_to_cites": "Convert plain links to cite templates",
   "tmladdarchivetalkonly": "Added archive talk-only",
   "tmladdarchivetalkonlyplaceholder": "This is a list item used in the talk-only message to suggest the addition of an archive URL.",
@@ -839,5 +843,9 @@
   "archivecopy": "Archive copy",
   "pipelinelagwarning": "The bot is currently experiencing a high load. This may cause delays in processing your request. The current estimated lag is {{lagminutes}} minute(s) and {{lagseconds}} second(s).",
   "pipelinelagwarningheader": "High load warning",
-  "timeoutnotice": "If you encounter a page timeout, your request may still be processing. Please wait a bit and check if the bot has made an edit on your behalf."
+  "timeoutnotice": "If you encounter a page timeout, your request may still be processing. Please wait a bit and check if the bot has made an edit on your behalf.",
+  "captcharequiredheader": "CAPTCHA needed",
+  "captcharequiredmessage": "The wiki wants a CAPTCHA answered before it accepts this edit. Answer it below and analyze the page again.",
+  "captchaprompt": "Answer to the CAPTCHA",
+  "captchaimagealt": "CAPTCHA image from the wiki"
 }

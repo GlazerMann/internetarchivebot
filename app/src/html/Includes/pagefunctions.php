@@ -1273,7 +1273,7 @@ function loadFPReporter() {
 		$bodyHTML->assignElement( "fplistbullet3", ( empty( $urlList ) ? "&mdash;" : $urlList ) );
 		if ( empty( $urlList ) ) $bodyHTML->assignElement( "reporteddisplay", "none" );
 		$urls = array_diff( $urls, $alreadyReported, $notfound, $notDead );
-		$checkIfDead = new CheckIfDead();
+		$checkIfDead = new PublicCheckIfDead();
 		$results = $checkIfDead->areLinksDead( $urls );
 		$errors = $checkIfDead->getErrors();
 		$whitelisted = [];
@@ -1303,7 +1303,9 @@ function loadFPReporter() {
 			}
 		}
 		foreach ( $urls as $id => $url ) {
-			if ( $results[$url] !== true ) {
+			// Only a link that was seen working resets its domain.  One that could not be judged (null), for example because
+			// the site turns our checker away, goes to the reviewers like a dead one.
+			if ( ( $results[$url] ?? null ) === false ) {
 				$toReset[] = $url;
 			} else {
 				if ( !in_array( $url, $whitelisted ) ) {
@@ -2262,6 +2264,54 @@ function loadURLInterface() {
 	$mainHTML->assignElement( "body", $bodyHTML->getLoadedTemplate() );
 }
 
+/**
+ * Read a domain search that uses ^, $ or *.
+ * ^ and $ tie the search to the start and end of the domain.  * stands for whole parts of a domain only: a leading
+ * "*." means the domain itself or any of its subdomains, and * anywhere else means one or more parts.
+ * Example: "*.example.com$" finds example.com and www.example.com, but not myexample.com or example.com.au.
+ *
+ * @param string $search The search term, in lower case
+ *
+ * @return array|false|null 'regex', a PCRE pattern without delimiters, 'literal', the longest stretch of plain text,
+ *                          and 'length', how many plain characters the search has.  Null if the term has no
+ *                          pattern characters, and false if the pattern is malformed.
+ */
+function parseDomainSearchPattern( $search ) {
+	if ( strpbrk( $search, '^$*' ) === false ) return null;
+	$anchorStart = substr( $search, 0, 1 ) === '^';
+	if ( $anchorStart ) $search = substr( $search, 1 );
+	$anchorEnd = substr( $search, -1 ) === '$';
+	if ( $anchorEnd ) $search = substr( $search, 0, -1 );
+	if ( $search === '' || strpbrk( $search, '^$' ) !== false ) return false;
+
+	$labels = explode( '.', $search );
+	$leadingWildcard = count( $labels ) > 1 && $labels[0] === '*';
+	$regex = $leadingWildcard ? '(?:^|\.)' : '';
+	$literal = $run = '';
+	$length = 0;
+	foreach ( $labels as $index => $label ) {
+		if ( $leadingWildcard && $index === 0 ) continue;
+		if ( $label === '*' ) {
+			$part = '[^.]+(?:\.[^.]+)*';
+			$run = '';
+		} elseif ( strpos( $label, '*' ) !== false ) {
+			// A * inside a part, such as ex*ample, isn't allowed.
+			return false;
+		} else {
+			$part = preg_quote( $label, '/' );
+			$run = $run === '' ? $label : "$run.$label";
+			if ( strlen( $run ) > strlen( $literal ) ) $literal = $run;
+			$length += strlen( $label );
+		}
+		if ( $index > ( $leadingWildcard ? 1 : 0 ) ) $regex .= '\.';
+		$regex .= $part;
+	}
+	if ( $anchorStart && !$leadingWildcard ) $regex = '^' . $regex;
+	if ( $anchorEnd ) $regex .= '$';
+
+	return [ 'regex' => $regex, 'literal' => $literal, 'length' => $length ];
+}
+
 function loadDomainInterface() {
 	global $mainHTML, $userObject, $dbObject, $loadedArguments, $accessibleWikis;
 	$bodyHTML = new HTMLLoader( "domaininterface", $userObject->getLanguage() );
@@ -2274,10 +2324,21 @@ function loadDomainInterface() {
 		$loadedArguments['domainsearch'] = strtolower( $loadedArguments['domainsearch'] );
 		$loadedArguments['domainsearch'] =
 			preg_replace( '/(?:[a-z0-9\+\-\.]*:)?\/\//i', "", $loadedArguments['domainsearch'], 1 );
+		$pattern = parseDomainSearchPattern( $loadedArguments['domainsearch'] );
 		if ( isset( $loadedArguments['exactmatch'] ) && $loadedArguments['exactmatch'] == "on" ) {
 			$searchSQL = "SELECT * FROM " . DB::quoteIdentifier( DB ) . ".externallinks_paywall WHERE `domain` = '" .
 				$dbObject->sanitize( $loadedArguments['domainsearch'] ) . "';";
-		} elseif ( strlen( $loadedArguments['domainsearch'] ) > 4 ) {
+		} elseif ( $pattern === false ) {
+			$mainHTML->setMessageBox( "danger", "{{{domaindataerror}}}", "{{{domainsearchpatterninvalid}}}" );
+			$bodyHTML->assignElement( "domainselectordisplaycontrol", "none" );
+			$bodyHTML->assignElement( "urlformdisplaycontrol", "none" );
+			goto domainfinish;
+		} elseif ( is_array( $pattern ) && $pattern['length'] > 4 ) {
+			// The plain text narrows the rows cheaply, and the pattern then picks the exact matches.
+			$searchSQL = "SELECT * FROM " . DB::quoteIdentifier( DB ) . ".externallinks_paywall WHERE `domain` LIKE '%" .
+				$dbObject->sanitize( addcslashes( $pattern['literal'], '\\%_' ) ) . "%' AND `domain` REGEXP '" .
+				$dbObject->sanitize( $pattern['regex'] ) . "';";
+		} elseif ( $pattern === null && strlen( $loadedArguments['domainsearch'] ) > 4 ) {
 			$searchSQL = "SELECT * FROM " . DB::quoteIdentifier( DB ) . ".externallinks_paywall WHERE `domain` LIKE '%" .
 				$dbObject->sanitize( $loadedArguments['domainsearch'] ) . "%';";
 		} else {
@@ -2679,7 +2740,7 @@ function loadDomainInterface() {
 }
 
 function loadPageAnalyser() {
-	global $mainHTML, $userObject, $runStats, $modifiedLinks, $loadedArguments, $dbObject;
+	global $mainHTML, $userObject, $runStats, $modifiedLinks, $loadedArguments, $dbObject, $editCaptcha;
 	$bodyHTML = new HTMLLoader( "pageanalysis", $userObject->getLanguage() );
 	$pageURL = "";
 	if ( !validatePermission( "analyzepage", false ) ) {
@@ -2719,6 +2780,29 @@ function loadPageAnalyser() {
 	}
 	if ( isset( $loadedArguments['restrictref'] ) && $loadedArguments['restrictref'] == "on" ) {
 		$bodyHTML->assignElement( "restrictref", "checked" );
+	}
+	if ( isset( $loadedArguments['reason'] ) && is_string( $loadedArguments['reason'] ) ) {
+		$bodyHTML->assignElement( "reasonvalueelement",
+			"value=\"" . HTMLLoader::escapeHTML( $loadedArguments['reason'] ) . "\""
+		);
+	}
+	// The wiki asked for a CAPTCHA on the last try.  Show it, so the answer goes with the next run.
+	if ( !empty( $editCaptcha ) ) {
+		$captchaText = "<div class=\"form-group\" id=\"captchaprompt\">\n";
+		if ( isset( $editCaptcha['url'] ) ) {
+			$captchaText .= "<img src=\"" . HTMLLoader::escapeURLAttribute( $editCaptcha['url'] ) .
+			                "\" alt=\"{{{captchaimagealt}}}\"><br>\n";
+		} else {
+			$captchaText .= "<p>" . HTMLLoader::escapeHTML( $editCaptcha['question'] ) . "</p>\n";
+		}
+		$captchaText .= "<label for=\"captchaword\">{{{captchaprompt}}}</label>\n";
+		$captchaText .= "<input type=\"hidden\" name=\"captchaid\" value=\"" . HTMLLoader::escapeHTML( $editCaptcha['id'] ) .
+		                "\">\n";
+		$captchaText .= "<input type=\"text\" class=\"form-control\" name=\"captchaword\" id=\"captchaword\" " .
+		                "autocomplete=\"off\" required>\n</div>\n";
+		$captchaElement = new HTMLLoader( $captchaText, $userObject->getLanguage() );
+		$captchaElement->finalize();
+		$bodyHTML->assignElement( "captchaelement", $captchaElement->getLoadedTemplate() );
 	}
 	if ( !is_null( $runStats ) ) {
 		$bodyHTML->assignElement( "timerequired", $runStats['runtime'] . " {{{seconds}}}" );
@@ -4409,6 +4493,11 @@ function loadConfigWiki( $fromSystem = false ) {
 			);
 		} else $bodyHTML->assignElement( "convert_archives_encoding0", "checked" );
 	}
+	if ( isset( $loadedArguments['leave_archive_urls'] ) ) {
+		if ( $loadedArguments['leave_archive_urls'] == 1 ) {
+			$bodyHTML->assignElement( "leave_archive_urls1", "checked" );
+		} else $bodyHTML->assignElement( "leave_archive_urls0", "checked" );
+	}
 	if ( isset( $loadedArguments['convert_to_cites'] ) ) {
 		if ( $loadedArguments['convert_to_cites'] == 1 ) {
 			$bodyHTML->assignElement( "convert_to_cites1", "checked" );
@@ -4687,6 +4776,12 @@ function loadConfigWiki( $fromSystem = false ) {
 				"checked"
 			);
 		}
+		// Wikis that saved their configuration before this setting existed get the default, No.
+		if ( isset( $configuration['leave_archive_urls'] ) ) {
+			$bodyHTML->assignElement( 'leave_archive_urls' . $configuration['leave_archive_urls'], "checked" );
+		} elseif ( !isset( $loadedArguments['leave_archive_urls'] ) ) {
+			$bodyHTML->assignElement( 'leave_archive_urls0', "checked" );
+		}
 		if ( isset( $configuration['convert_to_cites'] ) ) {
 			$bodyHTML->assignElement( 'convert_to_cites' . $configuration['convert_to_cites'], "checked" );
 		}
@@ -4771,6 +4866,69 @@ function loadConfigWiki( $fromSystem = false ) {
 	$bodyHTML->finalize();
 	$mainHTML->assignElement( "tooltitle", "{{{configurewikihead}}}" );
 	$mainHTML->assignElement( "body", $bodyHTML->getLoadedTemplate() );
+}
+
+/**
+ * Return a wiki's bot behavior settings, citation defaults and citation template rules, read-only, for the API.
+ * These are what the wiki configuration page shows.  Tools that edit pages before the bot visits
+ * them need to know how the bot will treat those pages, for example whether a dead link tag is
+ * trusted (tag_override) or which citation parameter values count as dead.
+ * Only the wiki's own settings are returned, never the default wiki's: the configuration page offers
+ * those as a starting point, but the bot does not use them.  The bot does not run on a wiki until every
+ * required setting is stored, so configured is false and missingsettings names the gaps until then.
+ * Nothing is written: the maps are read straight from the database, without CiteMap::getMaps(),
+ * which fills in missing rules and saves them.
+ */
+function loadWikiConfigData( &$jsonOut ) {
+	global $accessibleWikis;
+	if ( !validatePermission( "viewwikiconfig", false, $jsonOut ) ) return false;
+	if ( !defined( 'WIKIPEDIA' ) || !isset( $accessibleWikis[WIKIPEDIA] ) ) {
+		$jsonOut['requesterror'] = "404";
+		$jsonOut['errormessage'] = "Unknown wiki.  Use the wiki parameter to name one the bot runs on.";
+
+		return false;
+	}
+	$jsonOut['wiki'] = WIKIPEDIA;
+
+	$configuration = DB::getConfiguration( WIKIPEDIA, "wikiconfig" );
+	$jsonOut['missingsettings'] = API::getMissingConfiguration( $configuration );
+	$jsonOut['configured'] = empty( $jsonOut['missingsettings'] );
+	$jsonOut['wikiconfig'] = [];
+	foreach ( $configuration as $key => $value ) {
+		$jsonOut['wikiconfig'][$key] = exportConfigValue( $value );
+	}
+	// As in API::fetchConfiguration(): on farms that already save new links to the Wayback Machine,
+	// the bot never submits live links, whatever the wiki has stored.
+	if ( defined( 'FARMAUTOARCHIVES' ) && FARMAUTOARCHIVES ) $jsonOut['wikiconfig']['archive_alive'] = 0;
+
+	// CiteMap keeps the wiki's citation defaults beside the per-template rules, under reserved names:
+	// the default map for every cite template, the template used when converting links to citations,
+	// and the default archive title, as the citation rules page shows them.  __UPDATED__ only times
+	// CiteMap's own refreshes.
+	$jsonOut['citationdefaults'] = [ 'template' => null, 'title' => null, 'map' => null ];
+	$jsonOut['citationrules'] = [];
+	$rules = DB::getConfiguration( WIKIPEDIA, "citation-rules" );
+	$reserved = [ '__TEMPLATE__' => 'template', '__TITLE__' => 'title', '__GLOBAL__' => 'map' ];
+	if ( !empty( $rules ) ) foreach ( $rules as $name => $value ) {
+		if ( $name == '__UPDATED__' ) continue;
+		if ( isset( $reserved[$name] ) ) {
+			$jsonOut['citationdefaults'][$reserved[$name]] = exportConfigValue( $value );
+		} else {
+			$jsonOut['citationrules'][$name] = exportConfigValue( $value );
+		}
+	}
+
+	return true;
+}
+
+// A CiteMap becomes its map string, as the configuration pages show it, and its parsed map.
+function exportConfigValue( $value ) {
+	if ( $value instanceof CiteMap ) {
+		return [ 'mapstring' => $value->getString(), 'map' => $value->getMap() ];
+	}
+	if ( is_object( $value ) ) return null;
+
+	return $value;
 }
 
 function loadRunPages( &$jsonOut = false ) {
